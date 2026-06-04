@@ -3,6 +3,7 @@ package manager
 import (
 	"cmp"
 	"errors"
+	"sort"
 
 	"github.com/sirrobot01/decypharr/internal/config"
 	"github.com/sirrobot01/decypharr/internal/utils"
@@ -86,6 +87,38 @@ func (m *Manager) FilterDebrid(filter func(debrid.Client) bool) []debrid.Client 
 		return true
 	})
 	return filtered
+}
+
+// DebridClientsSorted returns debrid clients sorted by priority (lowest = highest priority).
+// Clients with the same priority maintain their config order. An optional filter can be nil
+// to include all clients, or a predicate to select a subset.
+func (m *Manager) DebridClientsSorted(filter func(debrid.Client) bool) []debrid.Client {
+	cfg := config.Get()
+	// Build a priority lookup from config
+	priorityMap := make(map[string]int, len(cfg.Debrids))
+	orderMap := make(map[string]int, len(cfg.Debrids))
+	for i, d := range cfg.Debrids {
+		priorityMap[d.Name] = d.Priority
+		orderMap[d.Name] = i
+	}
+
+	clients := m.FilterDebrid(func(c debrid.Client) bool {
+		if filter == nil {
+			return true
+		}
+		return filter(c)
+	})
+
+	sort.SliceStable(clients, func(i, j int) bool {
+		pi := priorityMap[clients[i].Config().Name]
+		pj := priorityMap[clients[j].Config().Name]
+		if pi != pj {
+			return pi < pj
+		}
+		return orderMap[clients[i].Config().Name] < orderMap[clients[j].Config().Name]
+	})
+
+	return clients
 }
 
 func (m *Manager) GetIngests() ([]types.IngestData, error) {

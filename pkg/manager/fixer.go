@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -43,10 +44,19 @@ type FixResult struct {
 
 // NewFixer creates a new Fixer instance
 func NewFixer(manager *Manager) *Fixer {
-	// GetReader debrid order from config
+	// GetReader debrid order from config, sorted by priority
 	cfg := config.Get()
-	debridOrder := make([]string, 0, len(cfg.Debrids))
-	for _, d := range cfg.Debrids {
+	debrids := make([]config.Debrid, len(cfg.Debrids))
+	copy(debrids, cfg.Debrids)
+	sort.SliceStable(debrids, func(i, j int) bool {
+		if debrids[i].Priority != debrids[j].Priority {
+			return debrids[i].Priority < debrids[j].Priority
+		}
+		return i < j
+	})
+
+	debridOrder := make([]string, 0, len(debrids))
+	for _, d := range debrids {
 		debridOrder = append(debridOrder, d.Name)
 	}
 
