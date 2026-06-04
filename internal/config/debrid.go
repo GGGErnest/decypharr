@@ -9,6 +9,7 @@ import (
 type Debrid struct {
 	Provider                     string   `json:"provider,omitempty"` // realdebrid, alldebrid, debridlink, torbox
 	Name                         string   `json:"name,omitempty"`
+	Priority                     int      `json:"priority,omitempty"` // Lower = higher priority. Providers with same priority fall back to config order.
 	APIKey                       string   `json:"api_key,omitempty"`
 	DownloadAPIKeys              []string `json:"download_api_keys,omitempty"`
 	DownloadUncached             bool     `json:"download_uncached,omitempty"`

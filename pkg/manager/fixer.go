@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"fmt"
+	"sort"
 	"time"
 
 	"github.com/puzpuzpuz/xsync/v4"
@@ -43,10 +44,19 @@ type FixResult struct {
 
 // NewFixer creates a new Fixer instance
 func NewFixer(manager *Manager) *Fixer {
-	// GetReader debrid order from config
+	// GetReader debrid order from config, sorted by priority
 	cfg := config.Get()
-	debridOrder := make([]string, 0, len(cfg.Debrids))
-	for _, d := range cfg.Debrids {
+	debrids := make([]config.Debrid, len(cfg.Debrids))
+	copy(debrids, cfg.Debrids)
+	sort.SliceStable(debrids, func(i, j int) bool {
+		if debrids[i].Priority != debrids[j].Priority {
+			return debrids[i].Priority < debrids[j].Priority
+		}
+		return i < j
+	})
+
+	debridOrder := make([]string, 0, len(debrids))
+	for _, d := range debrids {
 		debridOrder = append(debridOrder, d.Name)
 	}
 
@@ -106,21 +116,6 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 
 	var lastErr error
 	totalAttempts := 0
-	refreshNeeded := false
-	skipPersist := false
-	persistState := func() {
-		if skipPersist {
-			return
-		}
-		callback := func(t *storage.Entry) {
-			f.manager.RefreshEntries(true)
-		}
-		if !refreshNeeded {
-			callback = nil
-		}
-		_ = f.manager.AddOrUpdate(entry, callback)
-	}
-	defer persistState()
 
 	for _, debridName := range attemptOrder {
 		// Check if entry has been marked as failed to re-insert
@@ -142,6 +137,7 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 		f.manager.logger.Trace().
 			Str("debrid", debridName).
 			Str("infohash", entry.InfoHash).
+			Str("name", entry.Name).
 			Int("attempt", totalAttempts+1).
 			Msg("Attempting re-insertion")
 
@@ -167,7 +163,6 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 				Error:         nil,
 				AttemptsCount: totalAttempts,
 			}
-			refreshNeeded = true
 			req.result <- result
 			return result, nil
 		}
@@ -189,14 +184,9 @@ func (f *Fixer) FixTorrent(ctx context.Context, entry *storage.Entry, skipCurren
 	// Mark entry as bad
 	entry.Bad = true
 	entry.UpdatedAt = time.Now()
-	refreshNeeded = true
-
-	if err := f.manager.DeleteEntry(entry.InfoHash, true); err != nil {
-		f.manager.logger.Warn().Err(err).Str("infohash", entry.InfoHash).Msg("Failed to auto-prune terminal bad entry")
-	} else {
-		skipPersist = true
-		f.manager.logger.Info().Str("infohash", entry.InfoHash).Msg("Auto-pruned terminal bad entry")
-	}
+	_ = f.manager.AddOrUpdate(entry, func(t *storage.Entry) {
+		f.manager.RefreshEntries(true)
+	})
 
 	result := &FixResult{
 		Success:       false,
@@ -216,6 +206,11 @@ func (f *Fixer) MoveTorrent(entry *storage.Entry, debridName string, reinsert bo
 	if !entry.CanBeMoved() {
 		return false, fmt.Errorf("entry %s cannot be moved", entry.Name)
 	}
+
+	defer func() {
+		// Save to storage
+		_ = f.manager.AddOrUpdate(entry, nil) // No need to refresh mounts
+	}()
 
 	client := f.manager.ProviderClient(debridName)
 	if client == nil {

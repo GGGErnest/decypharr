@@ -327,7 +327,8 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		Files:    make(map[string]debridTypes.File),
 	}
 
-	clients := m.FilterDebrid(func(c common.Client) bool {
+	// Get clients sorted by priority (lowest number = highest priority)
+	clients := m.DebridClientsSorted(func(c common.Client) bool {
 		if importRequest.SelectedDebrid != "" && c.Config().Name != importRequest.SelectedDebrid {
 			return false
 		}
@@ -338,6 +339,50 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 		return nil, fmt.Errorf("no debrid clients available")
 	}
 
+	// ── Phase 1: Cache check ──
+	// Check IsAvailable on all providers in priority order.
+	// If the torrent is already cached on any provider, use the highest-priority match.
+	infohashes := []string{importRequest.Magnet.InfoHash}
+	for _, db := range clients {
+		if !db.SupportsCheck() {
+			continue
+		}
+		available := db.IsAvailable(infohashes)
+		if available[importRequest.Magnet.InfoHash] {
+			// Found cached — submit to this provider (returns instantly for cached)
+			dbt, err := db.SubmitMagnet(debridTorrent)
+			if err != nil || dbt == nil || dbt.Id == "" {
+				m.logger.Warn().Err(err).
+					Str("Provider", db.Config().Name).
+					Str("Hash", importRequest.Magnet.InfoHash).
+					Msg("Torrent reported as cached but SubmitMagnet failed, will try download")
+				break // Fall through to download phase
+			}
+			dbt.Arr = importRequest.Arr
+			m.logger.Info().
+				Str("Provider", db.Config().Name).
+				Str("Hash", importRequest.Magnet.InfoHash).
+				Str("Name", debridTorrent.Name).
+				Msg("Using cached torrent from provider")
+			torrent, err := db.CheckStatus(dbt)
+			if err != nil && torrent != nil && torrent.Id != "" {
+				go func(id string) {
+					_ = db.DeleteTorrent(id)
+				}(torrent.Id)
+			}
+			if err != nil {
+				break // Fall through to download phase
+			}
+			if torrent == nil {
+				break // Fall through to download phase
+			}
+			return torrent, nil
+		}
+	}
+
+	// ── Phase 2: Download ──
+	// Torrent not cached anywhere — submit to download in priority order.
+	// Fall through to next provider on failure.
 	errs := make([]error, 0, len(clients))
 
 	for _, db := range clients {
@@ -356,7 +401,7 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			Str("Hash", debridTorrent.InfoHash).
 			Str("Name", debridTorrent.Name).
 			Str("Action", string(importRequest.Action)).
-			Msg("Processing torrent")
+			Msg("Processing torrent — not cached, downloading")
 
 		dbt, err := db.SubmitMagnet(debridTorrent)
 		if err != nil || dbt == nil || dbt.Id == "" {
@@ -364,7 +409,7 @@ func (m *Manager) SendToDebrid(ctx context.Context, importRequest *ImportRequest
 			continue
 		}
 		dbt.Arr = importRequest.Arr
-		_logger.Info().Str("id", dbt.Id).Msgf("Entry: %s submitted to %s", dbt.Name, db.Config().Name)
+		_logger.Info().Str("id", dbt.Id).Msgf("Entry: %s submitted to %s for download", dbt.Name, db.Config().Name)
 
 		torrent, err := db.CheckStatus(dbt)
 		if err != nil && torrent != nil && torrent.Id != "" {

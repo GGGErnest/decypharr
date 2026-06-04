@@ -513,6 +513,15 @@ class ConfigManager {
                                        placeholder="1" value="1">
                                 <span class="text-sm opacity-70">Minimum free slot for this debrid</span>
                             </div>
+                            <div>
+                                <label class="label" for="debrid[${index}].priority">
+                                    <span class=" font-medium">Priority</span>
+                                </label>
+                                <input type="number" class="input w-full" 
+                                       name="debrid[${index}].priority" id="debrid[${index}].priority" 
+                                       placeholder="0" value="0" min="0" max="100">
+                                <span class="text-sm opacity-70">Priority for this provider (lower number = higher priority)</span>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -1267,6 +1276,7 @@ class ConfigManager {
             const torrentsRefreshIntervalInput = getField('torrents_refresh_interval');
             const downloadLinksRefreshIntervalInput = getField('download_links_refresh_interval');
             const autoExpireLinksAfterInput = getField('auto_expire_links_after');
+            const priorityInput = getField('priority');
 
             if (!nameInput || !providerInput || !apiKeyInput || !rateLimitInput || !repairRateLimitInput || !downloadRateLimitInput ||
                 !minimumFreeSlotInput || !proxyInput || !downloadUncachedInput || !unpackRarInput || !addSamplesInput ||
@@ -1286,7 +1296,8 @@ class ConfigManager {
                 download_uncached: downloadUncachedInput.checked,
                 unpack_rar: unpackRarInput.checked,
                 add_samples: addSamplesInput.checked,
-                user_agent: userAgentInput.value
+                user_agent: userAgentInput.value,
+                priority: priorityInput ? (parseInt(priorityInput.value) || 0) : 0
             };
 
             // Handle download API keys
