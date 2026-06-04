@@ -133,7 +133,26 @@ func (m *Manager) GetEntryChildren(group string) (*FileInfo, []FileInfo) {
 	return m.entry.Get(group)
 }
 
+func (m *Manager) isEntryItemBad(name string) bool {
+	item, err := m.storage.GetEntryItem(name)
+	if err != nil || item == nil {
+		return false
+	}
+	firstFile, err := item.GetFirstFile()
+	if err != nil || firstFile == nil || firstFile.InfoHash == "" {
+		return false
+	}
+	entry, err := m.storage.Get(firstFile.InfoHash)
+	if err != nil || entry == nil {
+		return false
+	}
+	return entry.Bad
+}
+
 func (m *Manager) GetTorrentChildren(name string) (*FileInfo, []FileInfo) {
+	if m.isEntryItemBad(name) {
+		return nil, nil
+	}
 	return m.entry.Get(torrentEntryCachePrefix + name)
 }
 
@@ -150,6 +169,9 @@ func (m *Manager) GetEntryInfo(name string) (*FileInfo, error) {
 	entry, err := m.storage.GetEntryItem(name)
 	if err != nil {
 		return nil, fmt.Errorf("entry %s not found", name)
+	}
+	if m.isEntryItemBad(name) {
+		return nil, fmt.Errorf("entry %s marked bad", name)
 	}
 
 	// get metadata from first file (all files in an entry share the same parent entry)
@@ -175,6 +197,9 @@ func (m *Manager) GetTorrentFile(torrentName, fileName string) (*FileInfo, error
 	entry, err := m.storage.GetEntryItem(torrentName)
 	if err != nil {
 		return nil, fmt.Errorf("torrent %s not found", torrentName)
+	}
+	if m.isEntryItemBad(torrentName) {
+		return nil, fmt.Errorf("torrent %s marked bad", torrentName)
 	}
 	file, err := entry.GetFile(fileName)
 	if err != nil {
@@ -208,6 +233,9 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 		var infos []FileInfo
 		seen := make(map[string]struct{})
 		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
+			if meta.Bad {
+				return nil
+			}
 			if _, ok := seen[meta.Name]; ok {
 				return nil
 			}
@@ -232,7 +260,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 		var infos []FileInfo
 		seen := make(map[string]struct{})
 		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if meta.Protocol == "torrent" {
+			if meta.Protocol == "torrent" && !meta.Bad {
 				if _, ok := seen[meta.Name]; ok {
 					return nil
 				}
@@ -258,7 +286,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 		var infos []FileInfo
 		seen := make(map[string]struct{})
 		err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-			if meta.Protocol == "nzb" {
+			if meta.Protocol == "nzb" && !meta.Bad {
 				if _, ok := seen[meta.Name]; ok {
 					return nil
 				}
@@ -316,7 +344,7 @@ func (m *Manager) getEntryChildren(group string) (*FileInfo, []FileInfo) {
 			var infos []FileInfo
 			seen := make(map[string]struct{})
 			err := m.storage.ForEachMeta(func(meta *storage.EntryMetaInfo) error {
-				if meta.Provider == group {
+				if meta.Provider == group && !meta.Bad {
 					if _, ok := seen[meta.Name]; ok {
 						return nil
 					}
