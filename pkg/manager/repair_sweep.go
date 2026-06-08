@@ -328,19 +328,19 @@ func (r *Repair) probeTorrentFile(ctx context.Context, entry *storage.Entry, fil
 	return res
 }
 
-// autoHealResults walks broken torrent infohashes and tries one re-insert per
-// infohash (singleflighted). On success, every file in that infohash group is
-// marked healthy.
+// autoHealResults walks broken infohashes and attempts repair:
+//   - Torrent: re-insert across debrids (singleflighted).
+//   - NZB: mark bad + auto-prune (Usenet articles can't be re-downloaded).
+//
+// On success, every file in that infohash group is marked healthy/pruned.
 func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal *healCache) {
+	// --- Torrent path: re-insert across debrids ---
 	byHash := make(map[string][]int)
 	for i, res := range results {
 		if !res.broken || res.protocol != config.ProtocolTorrent || res.infoHash == "" {
 			continue
 		}
 		byHash[res.infoHash] = append(byHash[res.infoHash], i)
-	}
-	if len(byHash) == 0 {
-		return
 	}
 	for infoHash, indices := range byHash {
 		entry, err := r.manager.GetEntry(infoHash)
@@ -358,6 +358,41 @@ func (r *Repair) autoHealResults(ctx context.Context, results []fileResult, heal
 			results[i].healthy = true
 			results[i].reason = "repaired"
 		}
+	}
+
+	// --- NZB path: mark bad + auto-prune (Usenet articles are gone permanently) ---
+	nzbByHash := make(map[string][]int)
+	for i, res := range results {
+		if !res.broken || res.protocol != config.ProtocolNZB || res.infoHash == "" {
+			continue
+		}
+		nzbByHash[res.infoHash] = append(nzbByHash[res.infoHash], i)
+	}
+	if len(nzbByHash) == 0 {
+		return
+	}
+	prunedAny := false
+	for infoHash, indices := range nzbByHash {
+		entry, err := r.manager.GetEntry(infoHash)
+		if err != nil || entry == nil {
+			continue
+		}
+		entry.Bad = true
+		entry.UpdatedAt = time.Now()
+		if err := r.manager.DeleteEntry(entry.InfoHash, true); err != nil {
+			r.logger.Warn().Err(err).Str("infohash", infoHash).Msg("Sweep: failed to auto-prune nzb entry")
+			_ = r.manager.AddOrUpdate(entry, nil) // persist Bad flag even if prune fails
+			continue
+		}
+		r.logger.Info().Str("infohash", infoHash).Str("name", entry.Name).Msg("Sweep: auto-pruned broken nzb entry")
+		prunedAny = true
+		for _, i := range indices {
+			results[i].broken = false
+			results[i].reason = "pruned"
+		}
+	}
+	if prunedAny {
+		r.manager.RefreshEntries(true)
 	}
 }
 
