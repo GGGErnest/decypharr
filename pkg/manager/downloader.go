@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	grab "github.com/cavaliergopher/grab/v3"
@@ -118,6 +119,14 @@ func (d *Downloader) process(entry *storage.Entry, mountPath string) error {
 		return d.processSymlink(entry, mountPath)
 	case config.DownloadActionStrm:
 		return d.processStrm(entry)
+	case config.DownloadActionSymlinkThenDownload:
+		// Step 1: Create symlinks for instant streaming from debrid
+		if err := d.processSymlink(entry, mountPath); err != nil {
+			return err
+		}
+		// Step 2: Background download to local disk + symlink swap + debrid cleanup
+		go d.backgroundDownloadAndSwap(entry)
+		return nil
 	case config.DownloadActionNone:
 		d.completeEntry(entry)
 		// Remove entry from queue
@@ -550,6 +559,250 @@ func (d *Downloader) processTorrentDownload(entry *storage.Entry) error {
 }
 
 // processUsenetDownload downloads NZB files via parallel NNTP segment fetching
+// backgroundDownloadAndSwap runs asynchronously after symlinks are created.
+// It downloads files from debrid/usenet to LocalDownloadFolder, then atomically
+// swaps each symlink to point to the local file, and finally removes the torrent
+// from the debrid provider.
+func (d *Downloader) backgroundDownloadAndSwap(entry *storage.Entry) {
+	cfg := config.Get()
+	localBase := cfg.LocalDownloadFolder
+	if localBase == "" {
+		d.logger.Error().Str("entry", entry.Name).Msg("LocalDownloadFolder not configured, skipping background download")
+		return
+	}
+
+	logger := d.logger.With().Str("component", "bg_downloader").Str("entry", entry.Name).Logger()
+	logger.Info().Str("local_folder", localBase).Msg("Starting background download for symlink-then-swap")
+
+	// Determine local download path: LocalDownloadFolder/{category}/{folder}
+	entryFolder := entry.GetFolder()
+	localDest := filepath.Join(localBase, entry.Category, entryFolder)
+
+	// Check disk space before starting
+	if err := d.checkDiskSpace(localBase, entry); err != nil {
+		logger.Error().Err(err).Msg("Disk space check failed, skipping background download")
+		return
+	}
+
+	// Create local destination directory
+	if err := os.MkdirAll(localDest, os.ModePerm); err != nil {
+		logger.Error().Err(err).Str("path", localDest).Msg("Failed to create local download directory")
+		return
+	}
+
+	// Download files
+	isNZB := entry.IsNZB()
+	files := entry.GetActiveFiles()
+	if len(files) == 0 {
+		logger.Error().Msg("No active files to download")
+		return
+	}
+
+	downloadedPaths := make(map[string]string, len(files)) // symlinkPath → localPath
+	failedCount := 0
+
+	for _, file := range files {
+		localFilePath := filepath.Join(localDest, file.Name)
+
+		if isNZB {
+			// Usenet: download via NNTP
+			if err := d.backgroundDownloadUsenetFile(entry, file, localFilePath, logger); err != nil {
+				logger.Error().Err(err).Str("file", file.Name).Msg("Background usenet download failed")
+				failedCount++
+				continue
+			}
+		} else {
+			// Debrid: download via HTTP
+			if err := d.backgroundDownloadDebridFile(entry, file, localFilePath, logger); err != nil {
+				logger.Error().Err(err).Str("file", file.Name).Msg("Background debrid download failed")
+				failedCount++
+				continue
+			}
+		}
+
+		// Map symlink path → local path for swap
+		symlinkPath := filepath.Join(entry.DownloadPath(), file.Name)
+		downloadedPaths[symlinkPath] = localFilePath
+		logger.Info().Str("file", file.Name).Str("local_path", localFilePath).Msg("Background download complete for file")
+	}
+
+	if failedCount > 0 {
+		logger.Warn().Int("failed", failedCount).Int("total", len(files)).Msg("Some files failed background download, keeping debrid symlinks for failed files")
+	}
+
+	if len(downloadedPaths) == 0 {
+		logger.Error().Msg("No files downloaded successfully, aborting symlink swap")
+		return
+	}
+
+	// Atomic symlink swap for each successfully downloaded file
+	swappedCount := 0
+	for symlinkPath, localPath := range downloadedPaths {
+		if err := d.atomicSymlinkSwap(symlinkPath, localPath); err != nil {
+			logger.Error().Err(err).Str("symlink", symlinkPath).Str("target", localPath).Msg("Failed to swap symlink, keeping debrid link")
+			continue
+		}
+		swappedCount++
+		logger.Info().Str("symlink", symlinkPath).Str("target", localPath).Msg("Symlink swapped to local file")
+	}
+
+	logger.Info().Int("swapped", swappedCount).Int("total", len(downloadedPaths)).Msg("Symlink swap complete")
+
+	// Only remove from debrid if ALL files were successfully downloaded and swapped
+	if !isNZB && failedCount == 0 && swappedCount == len(files) {
+		logger.Info().Msg("Removing torrent from debrid providers")
+		d.manager.RemoveTorrentPlacements(entry)
+		logger.Info().Msg("Torrent removed from debrid providers")
+	} else if isNZB {
+		logger.Info().Msg("Usenet entry — no provider cleanup needed")
+	} else {
+		logger.Info().Msg("Keeping debrid placements — not all files swapped successfully")
+	}
+
+	// Notify
+	d.manager.Notifications.Notify(notifications.Event{
+		Type:    config.EventDownloadComplete,
+		Status:  "success",
+		Entry:   entry,
+		Message: fmt.Sprintf("Background download complete: %s (%d/%d files local)", entry.Name, swappedCount, len(files)),
+	})
+}
+
+// backgroundDownloadDebridFile downloads a single file from debrid via HTTP to local disk
+func (d *Downloader) backgroundDownloadDebridFile(entry *storage.Entry, file *storage.File, localFilePath string, logger zerolog.Logger) error {
+	downloadLink, err := d.manager.linkService.GetLink(d.operationContext(), entry, file.Name)
+	if err != nil {
+		return fmt.Errorf("failed to get download link: %w", err)
+	}
+
+	// Ensure parent dir exists
+	if err := os.MkdirAll(filepath.Dir(localFilePath), os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create parent directory: %w", err)
+	}
+
+	// Reuse the existing localDownloader with a no-op progress callback
+	noOpProgress := func(downloaded int64, speed int64) {}
+
+	if err := d.localDownloader(
+		downloadLink.DownloadLink,
+		localFilePath,
+		file.ByteRange,
+		noOpProgress,
+	); err != nil {
+		return fmt.Errorf("download failed: %w", err)
+	}
+
+	// Verify file exists and has non-zero size
+	info, err := os.Stat(localFilePath)
+	if err != nil {
+		return fmt.Errorf("downloaded file not accessible: %w", err)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("downloaded file is empty")
+	}
+
+	return nil
+}
+
+// backgroundDownloadUsenetFile downloads a single file via NNTP to local disk
+func (d *Downloader) backgroundDownloadUsenetFile(entry *storage.Entry, file *storage.File, localFilePath string, logger zerolog.Logger) error {
+	if d.manager.usenet == nil {
+		return fmt.Errorf("usenet client not configured")
+	}
+
+	// Ensure parent dir exists
+	if err := os.MkdirAll(filepath.Dir(localFilePath), os.ModePerm); err != nil {
+		return fmt.Errorf("failed to create parent directory: %w", err)
+	}
+
+	destFile, err := os.Create(localFilePath)
+	if err != nil {
+		return fmt.Errorf("failed to create file: %w", err)
+	}
+	defer destFile.Close()
+
+	noOpProgress := func(downloaded int64, speed int64) {}
+
+	if err := d.manager.usenet.Download(d.operationContext(), entry.InfoHash, file.Name, destFile, noOpProgress); err != nil {
+		_ = os.Remove(localFilePath)
+		return fmt.Errorf("NNTP download failed: %w", err)
+	}
+
+	// Verify file
+	info, err := os.Stat(localFilePath)
+	if err != nil {
+		return fmt.Errorf("downloaded file not accessible: %w", err)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("downloaded file is empty")
+	}
+
+	return nil
+}
+
+// atomicSymlinkSwap atomically replaces an existing symlink with a new one
+// pointing to localPath. Uses temp symlink + os.Rename for atomicity.
+func (d *Downloader) atomicSymlinkSwap(symlinkPath, localPath string) error {
+	dir := filepath.Dir(symlinkPath)
+	base := filepath.Base(symlinkPath)
+	tmpPath := filepath.Join(dir, "."+base+".swap_tmp")
+
+	// Create temp symlink pointing to local file
+	if err := os.Symlink(localPath, tmpPath); err != nil {
+		return fmt.Errorf("failed to create temp symlink: %w", err)
+	}
+
+	// Atomic rename: temp → original (replaces old symlink atomically)
+	if err := os.Rename(tmpPath, symlinkPath); err != nil {
+		_ = os.Remove(tmpPath) // cleanup temp on failure
+		return fmt.Errorf("failed to swap symlink: %w", err)
+	}
+
+	return nil
+}
+
+// checkDiskSpace verifies there's enough free space on the target filesystem
+// for the entry's total file size
+func (d *Downloader) checkDiskSpace(path string, entry *storage.Entry) error {
+	files := entry.GetActiveFiles()
+	totalSize := int64(0)
+	for _, file := range files {
+		totalSize += file.Size
+	}
+	if totalSize == 0 {
+		return nil // nothing to download
+	}
+
+	var stat syscall.Statfs_t
+	if err := syscall.Statfs(path, &stat); err != nil {
+		// If we can't check, proceed anyway — better to try than block
+		d.logger.Warn().Err(err).Str("path", path).Msg("Could not check disk space, proceeding")
+		return nil
+	}
+
+	freeBytes := stat.Bavail * uint64(stat.Bsize)
+	// Require 10% headroom
+	required := uint64(float64(totalSize) * 1.1)
+	if freeBytes < required {
+		return fmt.Errorf("insufficient disk space: need %s, have %s",
+			formatBytes(int64(required)), formatBytes(int64(freeBytes)))
+	}
+	return nil
+}
+
+func formatBytes(b int64) string {
+	const unit = 1024
+	if b < unit {
+		return fmt.Sprintf("%d B", b)
+	}
+	div, exp := int64(unit), 0
+	for n := b / unit; n >= unit; n /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(b)/float64(div), "KMGTPE"[exp])
+}
+
 func (d *Downloader) processUsenetDownload(entry *storage.Entry) error {
 	if d.manager.usenet == nil {
 		return fmt.Errorf("usenet client not configured")

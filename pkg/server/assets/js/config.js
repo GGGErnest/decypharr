@@ -159,7 +159,7 @@ class ConfigManager {
             'nzb_user_agent', 'download_folder', 'refresh_interval',
             'max_downloads', 'skip_pre_cache', 'always_rm_tracker_urls',
             'folder_naming', 'refresh_dirs', 'disable_webdav',
-            'default_download_action', 'app_url'
+            'default_download_action', 'app_url', 'local_download_folder'
         ];
 
         fields.forEach(field => {
@@ -188,11 +188,21 @@ class ConfigManager {
         if (!actionSelect) return;
 
         const toggleDownloaderOptions = () => {
-            const isDownload = actionSelect.value === 'download';
+            const action = actionSelect.value;
+            const isDownload = action === 'download';
+            const isHybrid = action === 'symlink_then_download';
+
+            // Toggle max_downloads (only for pure download mode)
             document.querySelectorAll('.downloader-option').forEach(el => {
                 el.disabled = !isDownload;
                 el.closest('div').classList.toggle('opacity-50', !isDownload);
             });
+
+            // Toggle local download folder (only for hybrid mode)
+            const localField = document.getElementById('localDownloadFolderField');
+            if (localField) {
+                localField.classList.toggle('hidden', !isHybrid);
+            }
         };
 
         actionSelect.addEventListener('change', toggleDownloaderOptions);
@@ -1156,6 +1166,7 @@ class ConfigManager {
             download_folder: document.querySelector('[name="download_folder"]').value,
             refresh_interval: document.querySelector('[name="refresh_interval"]').value || "30s",
             default_download_action: document.querySelector('[name="default_download_action"]')?.value || "symlink",
+            local_download_folder: document.querySelector('[name="local_download_folder"]')?.value || "",
             max_downloads: parseInt(document.querySelector('[name="max_downloads"]').value) || 0,
             skip_pre_cache: document.querySelector('[name="skip_pre_cache"]').checked,
             always_rm_tracker_urls: document.querySelector('[name="always_rm_tracker_urls"]').checked,

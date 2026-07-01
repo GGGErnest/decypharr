@@ -36,10 +36,11 @@ const (
 )
 
 const (
-	DownloadActionSymlink  DownloadAction = "symlink"
-	DownloadActionDownload DownloadAction = "download"
-	DownloadActionStrm     DownloadAction = "strm"
-	DownloadActionNone     DownloadAction = "none"
+	DownloadActionSymlink            DownloadAction = "symlink"
+	DownloadActionDownload           DownloadAction = "download"
+	DownloadActionStrm               DownloadAction = "strm"
+	DownloadActionNone               DownloadAction = "none"
+	DownloadActionSymlinkThenDownload DownloadAction = "symlink_then_download"
 )
 
 const (
@@ -173,6 +174,7 @@ type Config struct {
 	FolderNaming          WebDavFolderNaming       `json:"folder_naming,omitempty"`
 	CustomFolders         map[string]CustomFolders `json:"custom_folders,omitempty"`
 	DefaultDownloadAction DownloadAction           `json:"default_download_action,omitempty"`
+	LocalDownloadFolder   string                   `json:"local_download_folder,omitempty"`
 
 	RefreshDirs  string `json:"refresh_dirs,omitempty"`
 	Retries      int    `json:"retries,omitempty"`
@@ -402,6 +404,10 @@ func (c *Config) setDefaults() {
 
 	if c.DefaultDownloadAction == "" {
 		c.DefaultDownloadAction = DownloadActionSymlink
+	}
+
+	if c.LocalDownloadFolder == "" {
+		c.LocalDownloadFolder = filepath.Join(GetMainPath(), "local_media")
 	}
 
 	for i, debrid := range c.Debrids {

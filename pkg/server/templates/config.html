@@ -256,6 +256,7 @@
                                         <option value="symlink">Create Symlink</option>
                                         <option value="strm">Create STRM Files</option>
                                         <option value="download">Download Files</option>
+                                        <option value="symlink_then_download">Symlink → Download Later</option>
                                         <option value="none">No Action</option>
                                     </select>
                                 </div>
@@ -266,6 +267,18 @@
                                     <input type="number" class="input w-full downloader-option" name="max_downloads"
                                            id="max_downloads" min="0" disabled>
                                     <span class="text-sm opacity-70">Max simultaneous downloads (0 = unlimited)</span>
+                                </div>
+                            </div>
+
+                            <div id="localDownloadFolderField" class="grid grid-cols-1 lg:grid-cols-2 gap-4 hidden">
+                                <div>
+                                    <label class="label" for="local_download_folder">
+                                        <span class="font-medium">Local Download Folder</span>
+                                    </label>
+                                    <input type="text" class="input w-full" name="local_download_folder"
+                                           id="local_download_folder"
+                                           placeholder="/mnt/usb-pool/local_media/">
+                                    <span class="text-sm opacity-70">Background download destination (HDD). Symlinks swap here after download completes, then torrent is removed from debrid.</span>
                                 </div>
                             </div>
 
